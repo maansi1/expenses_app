@@ -1,0 +1,171 @@
+// Prisma schema for Shared Expenses App
+// Run: npx prisma migrate dev --name init   (after setting DATABASE_URL in .env)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum SplitType {
+  EQUAL
+  UNEQUAL    // explicit amounts per person
+  PERCENTAGE // explicit % per person
+  SHARE      // weighted shares (e.g. 1,2,1,2)
+}
+
+enum AnomalyAction {
+  IMPORTED_AS_IS
+  IMPORTED_WITH_FIX
+  IMPORTED_AS_SETTLEMENT
+  FLAGGED_FOR_REVIEW
+  SKIPPED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+
+  memberships     GroupMember[]
+  expensesPaid    Expense[]      @relation("ExpensePayer")
+  expenseSplits   ExpenseSplit[]
+  settlementsPaid Settlement[]   @relation("SettlementPayer")
+  settlementsRecv Settlement[]   @relation("SettlementReceiver")
+  importBatches   ImportBatch[]
+}
+
+model Group {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  members      GroupMember[]
+  expenses     Expense[]
+  settlements  Settlement[]
+  importBatches ImportBatch[]
+}
+
+// Membership is time-bounded: a person "belongs" to a group only between
+// joinedAt and leftAt (leftAt = null means still a member).
+// This is how we answer "should March electricity affect Sam's balance?"
+model GroupMember {
+  id       String    @id @default(cuid())
+  groupId  String
+  userId   String
+  joinedAt DateTime
+  leftAt   DateTime?
+
+  group Group @relation(fields: [groupId], references: [id])
+  user  User  @relation(fields: [userId], references: [id])
+
+  @@unique([groupId, userId, joinedAt])
+}
+
+model Expense {
+  id          String    @id @default(cuid())
+  groupId     String
+  description String
+  date        DateTime
+  // Original values as they appeared in source (or as entered by user)
+  amount       Float
+  currency     String   // "INR" or "USD"
+  exchangeRate Float    @default(1) // rate used to convert to INR, documented in DECISIONS.md
+  amountInr    Float    // amount * exchangeRate, rounded to 2 decimals
+
+  paidById   String
+  splitType  SplitType
+  notes      String?
+
+  // Anomaly / review flags (set by importer, resolved via UI)
+  flagged       Boolean  @default(false)
+  flagReason    String?
+  duplicateOfId String?  // points to another Expense id if user marks this as a duplicate
+  ignored       Boolean  @default(false) // soft-delete: excluded from balances but kept for audit
+
+  importBatchId String?
+  createdAt     DateTime @default(now())
+
+  group   Group          @relation(fields: [groupId], references: [id])
+  paidBy  User           @relation("ExpensePayer", fields: [paidById], references: [id])
+  splits  ExpenseSplit[]
+  importBatch ImportBatch? @relation(fields: [importBatchId], references: [id])
+}
+
+// One row per person involved in an expense's split.
+// shareValue = the raw input (e.g. 30 for 30%, or 2 for "2 shares"); null for EQUAL.
+// amountInr = the actual computed INR amount this person owes for this expense.
+model ExpenseSplit {
+  id        String  @id @default(cuid())
+  expenseId String
+  userId    String
+  shareValue Float?
+  amountInr  Float
+  excluded   Boolean @default(false) // e.g. not an active member on expense date
+  excludedReason String?
+
+  expense Expense @relation(fields: [expenseId], references: [id])
+  user    User    @relation(fields: [userId], references: [id])
+
+  @@unique([expenseId, userId])
+}
+
+// A direct payment between two members that settles balances.
+// Distinct from Expense: it has no split, it just moves balance from one
+// person to another.
+model Settlement {
+  id           String   @id @default(cuid())
+  groupId      String
+  paidById     String
+  paidToId     String
+  date         DateTime
+  amount       Float
+  currency     String
+  exchangeRate Float    @default(1)
+  amountInr    Float
+  notes        String?
+
+  importBatchId String?
+  createdAt     DateTime @default(now())
+
+  group  Group @relation(fields: [groupId], references: [id])
+  paidBy User  @relation("SettlementPayer", fields: [paidById], references: [id])
+  paidTo User  @relation("SettlementReceiver", fields: [paidToId], references: [id])
+  importBatch ImportBatch? @relation(fields: [importBatchId], references: [id])
+}
+
+// One row per CSV import run. The "Import report" deliverable is generated
+// from this + its ImportAnomaly children.
+model ImportBatch {
+  id           String   @id @default(cuid())
+  groupId      String
+  fileName     String
+  importedById String
+  createdAt    DateTime @default(now())
+
+  group      Group          @relation(fields: [groupId], references: [id])
+  importedBy User           @relation(fields: [importedById], references: [id])
+  anomalies  ImportAnomaly[]
+  expenses    Expense[]
+  settlements Settlement[]
+}
+
+// One row per detected data problem in the CSV.
+model ImportAnomaly {
+  id            String        @id @default(cuid())
+  importBatchId String
+  rowNumber     Int
+  rawRow        String        // original CSV row, JSON-encoded, for audit
+  anomalyType   String        // e.g. "DUPLICATE", "BAD_NUMBER_FORMAT", "MISSING_PAYER"
+  description   String
+  action        AnomalyAction
+  resolved      Boolean       @default(false) // true once a user has reviewed/approved
+  relatedExpenseId String?
+
+  importBatch ImportBatch @relation(fields: [importBatchId], references: [id])
+}
